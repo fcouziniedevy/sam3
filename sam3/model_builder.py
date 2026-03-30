@@ -5,7 +5,7 @@
 import os
 from typing import Optional
 
-import pkg_resources
+from importlib.resources import files
 import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download
@@ -232,8 +232,24 @@ def _create_segmentation_head(compile_mode=None):
     return segmentation_head
 
 
-def _create_geometry_encoder():
-    """Create geometry encoder with all its components."""
+def _create_geometry_encoder(geo_config: dict = None):
+    """Create geometry encoder with all its components.
+
+    Args:
+        geo_config: Optional dict overriding default encoding flags. Keys:
+            points_direct_project, points_pool, points_pos_enc,
+            boxes_direct_project, boxes_pool, boxes_pos_enc,
+            masks_direct_project, masks_pool, masks_pos_enc.
+            All default to True.
+    """
+    config = {
+        'points_direct_project': True, 'points_pool': True, 'points_pos_enc': True,
+        'boxes_direct_project': True, 'boxes_pool': True, 'boxes_pos_enc': True,
+        'masks_direct_project': True, 'masks_pool': True, 'masks_pos_enc': True,
+    }
+    if geo_config:
+        config.update(geo_config)
+
     # Create position encoding for geometry encoder
     geo_pos_enc = _create_position_encoding()
     # Create CX block for fuser
@@ -272,12 +288,15 @@ def _create_geometry_encoder():
     input_geometry_encoder = SequenceGeometryEncoder(
         pos_enc=geo_pos_enc,
         encode_boxes_as_points=False,
-        points_direct_project=True,
-        points_pool=True,
-        points_pos_enc=True,
-        boxes_direct_project=True,
-        boxes_pool=True,
-        boxes_pos_enc=True,
+        points_direct_project=config['points_direct_project'],
+        points_pool=config['points_pool'],
+        points_pos_enc=config['points_pos_enc'],
+        boxes_direct_project=config['boxes_direct_project'],
+        boxes_pool=config['boxes_pool'],
+        boxes_pos_enc=config['boxes_pos_enc'],
+        masks_direct_project=config['masks_direct_project'],
+        masks_pool=config['masks_pool'],
+        masks_pos_enc=config['masks_pos_enc'],
         d_model=256,
         num_layers=3,
         layer=geo_layer,
@@ -286,6 +305,20 @@ def _create_geometry_encoder():
         add_post_encode_proj=True,
     )
     return input_geometry_encoder
+
+
+def _init_mask_projections_from_boxes(model):
+    """Initialize mask projection weights from box projection weights."""
+    geo_enc = model.geometry_encoder
+    if geo_enc.boxes_direct_project is not None and geo_enc.masks_direct_project is not None:
+        geo_enc.masks_direct_project.weight.data.copy_(geo_enc.boxes_direct_project.weight.data)
+        geo_enc.masks_direct_project.bias.data.copy_(geo_enc.boxes_direct_project.bias.data)
+    if geo_enc.boxes_pool_project is not None and geo_enc.masks_pool_project is not None:
+        geo_enc.masks_pool_project.weight.data.copy_(geo_enc.boxes_pool_project.weight.data)
+        geo_enc.masks_pool_project.bias.data.copy_(geo_enc.boxes_pool_project.bias.data)
+    if geo_enc.boxes_pos_enc_project is not None and geo_enc.masks_pos_enc_project is not None:
+        geo_enc.masks_pos_enc_project.weight.data.copy_(geo_enc.boxes_pos_enc_project.weight.data)
+        geo_enc.masks_pos_enc_project.bias.data.copy_(geo_enc.boxes_pos_enc_project.bias.data)
 
 
 def _create_sam3_model(
@@ -566,6 +599,7 @@ def build_sam3_image_model(
     enable_segmentation=True,
     enable_inst_interactivity=False,
     compile=False,
+    geo_config: dict = None,
 ):
     """
     Build SAM3 image model
@@ -583,9 +617,7 @@ def build_sam3_image_model(
         A SAM3 image model
     """
     if bpe_path is None:
-        bpe_path = pkg_resources.resource_filename(
-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
-        )
+        bpe_path = str(files("sam3").joinpath("assets/bpe_simple_vocab_16e6.txt.gz"))
 
     # Create visual components
     compile_mode = "default" if compile else None
@@ -613,7 +645,7 @@ def build_sam3_image_model(
     )
 
     # Create geometry encoder
-    input_geometry_encoder = _create_geometry_encoder()
+    input_geometry_encoder = _create_geometry_encoder(geo_config=geo_config)
     if enable_inst_interactivity:
         sam3_pvs_base = build_tracker(apply_temporal_disambiguation=False)
         inst_predictor = SAM3InteractiveImagePredictor(sam3_pvs_base)
@@ -634,6 +666,8 @@ def build_sam3_image_model(
     # Load checkpoint if provided
     if checkpoint_path is not None:
         _load_checkpoint(model, checkpoint_path)
+    # Initialize mask projections from box weights (mask layers are new, not in checkpoint)
+    _init_mask_projections_from_boxes(model)
 
     # Setup device and mode
     model = _setup_device_and_mode(model, device, eval_mode)
@@ -672,9 +706,7 @@ def build_sam3_video_model(
         Sam3VideoInferenceWithInstanceInteractivity: The instantiated dense tracking model
     """
     if bpe_path is None:
-        bpe_path = pkg_resources.resource_filename(
-            "sam3", "assets/bpe_simple_vocab_16e6.txt.gz"
-        )
+        bpe_path = str(files("sam3").joinpath("assets/bpe_simple_vocab_16e6.txt.gz"))
 
     # Build Tracker module
     tracker = build_tracker(apply_temporal_disambiguation=apply_temporal_disambiguation)

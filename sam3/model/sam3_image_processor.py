@@ -6,6 +6,7 @@ from typing import Dict, List
 import numpy as np
 import PIL
 import torch
+from PIL import Image
 from sam3.model import box_ops
 from sam3.model.data_misc import FindStage, interpolate
 from torchvision.transforms import v2
@@ -110,6 +111,89 @@ class Sam3Processor:
         return state
 
     @torch.inference_mode()
+    @torch.inference_mode()
+    def add_prompt(self, payload: Dict, state: Dict) -> Dict:
+        """Add a prompt using a unified payload interface.
+
+        Examples:
+            add_prompt({"type": "text", "text": "a cat"}, state)
+            add_prompt({"type": "point", "point": [100, 200], "label": True}, state)
+            add_prompt({"type": "box", "box": [x, y, w, h], "label": True}, state)
+            add_prompt({"type": "mask", "mask": mask_tensor, "label": True}, state)
+        """
+        if "backbone_out" not in state:
+            raise ValueError("You must call set_image before add_prompt")
+
+        prompt_type = payload.get("type")
+
+        if prompt_type == "text":
+            text_outputs = self.model.backbone.forward_text([payload["text"]], device=self.device)
+            state["backbone_out"].update(text_outputs)
+            geometric_prompt = self.model._get_dummy_prompt()
+            encoded = self.model._encode_prompt(
+                backbone_out=state["backbone_out"],
+                find_input=self.find_stage,
+                geometric_prompt=geometric_prompt,
+            )
+            state.update(encoded)
+            return state
+
+        if prompt_type not in ["point", "box", "mask"]:
+            raise ValueError(f"Unsupported prompt type: {prompt_type}")
+
+        if "language_features" not in state["backbone_out"]:
+            dummy_text_outputs = self.model.backbone.forward_text(["visual"], device=self.device)
+            state["backbone_out"].update(dummy_text_outputs)
+
+        if "geometric_prompt" not in state:
+            state["geometric_prompt"] = self.model._get_dummy_prompt()
+
+        if prompt_type == "point":
+            img_w = state["original_width"]
+            img_h = state["original_height"]
+            normalized_point = [payload["point"][0] / img_w, payload["point"][1] / img_h]
+            points = torch.tensor(normalized_point, device=self.device, dtype=torch.float32).view(1, 1, 2)
+            labels = torch.tensor([payload["label"]], device=self.device, dtype=torch.bool).view(1, 1)
+            state["geometric_prompt"].append_points(points, labels)
+
+        elif prompt_type == "box":
+            img_w = state["original_width"]
+            img_h = state["original_height"]
+            box_tensor = torch.tensor(payload["box"], device=self.device, dtype=torch.float32).view(1, 4)
+            box_cxcywh = box_ops.box_xywh_to_cxcywh(box_tensor)
+            normalized_box = box_cxcywh / torch.tensor([img_w, img_h, img_w, img_h], device=self.device, dtype=torch.float32)
+            boxes = normalized_box.view(1, 1, 4)
+            labels = torch.tensor([payload["label"]], device=self.device, dtype=torch.bool).view(1, 1)
+            state["geometric_prompt"].append_boxes(boxes, labels)
+
+        elif prompt_type == "mask":
+            mask = payload["mask"]
+            img_h = state["original_height"]
+            img_w = state["original_width"]
+            if not isinstance(mask, torch.Tensor):
+                mask = torch.from_numpy(mask)
+            mask_h, mask_w = mask.shape[-2:]
+            if mask_h != img_h or mask_w != img_w:
+                mask_pil = Image.fromarray((mask.numpy() * 255).astype(np.uint8))
+                mask_pil = mask_pil.resize((img_w, img_h), Image.Resampling.NEAREST)
+                mask = torch.from_numpy(np.array(mask_pil) / 255.0).float()
+            mask_pil = Image.fromarray((mask.numpy() * 255).astype(np.uint8))
+            mask_resized = mask_pil.resize((self.resolution, self.resolution), Image.Resampling.NEAREST)
+            mask_tensor = torch.from_numpy(np.array(mask_resized) / 255.0).float()
+            masks = mask_tensor.to(device=self.device, dtype=torch.float32).view(1, 1, 1, *mask_tensor.shape[-2:])
+            labels = torch.tensor([payload["label"]], device=self.device, dtype=torch.long).view(1, 1)
+            state["geometric_prompt"].append_masks(masks, labels)
+
+        encoded = self.model._encode_prompt(
+            backbone_out=state["backbone_out"],
+            find_input=self.find_stage,
+            geometric_prompt=state["geometric_prompt"],
+        )
+        state.update(encoded)
+        if "geometric_prompt" in state:
+            del state["geometric_prompt"]
+        return state
+
     def set_text_prompt(self, prompt: str, state: Dict):
         """Sets the text prompt and run the inference"""
 
@@ -163,7 +247,10 @@ class Sam3Processor:
                 if key in state["backbone_out"]:
                     del state["backbone_out"][key]
 
-        keys_to_del = ["geometric_prompt", "boxes", "masks", "masks_logits", "scores"]
+        keys_to_del = [
+            "geometric_prompt", "prompt", "prompt_mask", "boxes", "masks", "masks_logits", "scores",
+            "geo_feats", "geo_masks", "txt_feats", "txt_masks",
+        ]
         for key in keys_to_del:
             if key in state:
                 del state[key]
@@ -181,12 +268,19 @@ class Sam3Processor:
 
     @torch.inference_mode()
     def _forward_grounding(self, state: Dict):
-        outputs = self.model.forward_grounding(
-            backbone_out=state["backbone_out"],
-            find_input=self.find_stage,
-            geometric_prompt=state["geometric_prompt"],
-            find_target=None,
-        )
+        if "prompt" in state:
+            outputs = self.model.forward_grounding(
+                backbone_out=state["backbone_out"],
+                find_input=self.find_stage,
+                prompt=state["prompt"],
+                prompt_mask=state["prompt_mask"],
+            )
+        else:
+            outputs = self.model.forward_grounding(
+                backbone_out=state["backbone_out"],
+                find_input=self.find_stage,
+                geometric_prompt=state["geometric_prompt"],
+            )
 
         out_bbox = outputs["pred_boxes"]
         out_logits = outputs["pred_logits"]

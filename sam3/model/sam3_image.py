@@ -206,7 +206,15 @@ class Sam3Image(torch.nn.Module):
         else:
             prompt = torch.cat([geo_feats, visual_prompt_embed], dim=0)
             prompt_mask = torch.cat([geo_masks, visual_prompt_mask], dim=1)
-        return prompt, prompt_mask, backbone_out
+        return {
+            "prompt": prompt,
+            "prompt_mask": prompt_mask,
+            "geo_feats": geo_feats,
+            "geo_masks": geo_masks,
+            "txt_feats": txt_feats,
+            "txt_masks": txt_masks,
+            "backbone_out": backbone_out,
+        }
 
     def _run_encoder(
         self,
@@ -440,13 +448,17 @@ class Sam3Image(torch.nn.Module):
         self,
         backbone_out,
         find_input,
-        find_target,
-        geometric_prompt: Prompt,
+        find_target=None,
+        geometric_prompt: Prompt = None,
+        prompt=None,
+        prompt_mask=None,
     ):
-        with torch.profiler.record_function("SAM3Image._encode_prompt"):
-            prompt, prompt_mask, backbone_out = self._encode_prompt(
-                backbone_out, find_input, geometric_prompt
-            )
+        if prompt is None:
+            with torch.profiler.record_function("SAM3Image._encode_prompt"):
+                encoded = self._encode_prompt(backbone_out, find_input, geometric_prompt)
+            prompt = encoded["prompt"]
+            prompt_mask = encoded["prompt_mask"]
+            backbone_out = encoded["backbone_out"]
         # Run the encoder
         with torch.profiler.record_function("SAM3Image._run_encoder"):
             backbone_out, encoder_out, _ = self._run_encoder(
@@ -485,7 +497,7 @@ class Sam3Image(torch.nn.Module):
                 hs=hs,
             )
 
-        if self.training or self.num_interactive_steps_val > 0:
+        if (self.training or self.num_interactive_steps_val > 0) and find_target is not None:
             self._compute_matching(out, self.back_convert(find_target))
         return out
 

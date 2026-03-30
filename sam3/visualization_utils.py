@@ -931,6 +931,21 @@ def show_points(coords, labels, ax, marker_size=375):
     )
 
 
+def plot_mask_contour(mask, ax=None, color=[1, 1, 0], alpha=0.4):
+    """Draw the input mask prompt with contour outline only (no area fill)."""
+    if ax is None:
+        ax = plt.gca()
+    mask_np = mask.cpu().numpy() if isinstance(mask, torch.Tensor) else mask
+
+    ax.contour(mask_np, levels=[0.5], colors=[color], linewidths=2, linestyles="dashed")
+
+    if mask_np.sum() > 0:
+        y_coords, x_coords = np.where(mask_np > 0.5)
+        cx, cy = x_coords.mean(), y_coords.min() - 10
+        ax.text(cx, cy, "PROMPT", color=color, fontsize=12, fontweight="bold",
+                ha="center", va="bottom", bbox=dict(boxstyle="round,pad=0.2", fc="black", alpha=0.5))
+
+
 def load_frame(frame):
     if isinstance(frame, np.ndarray):
         img = frame

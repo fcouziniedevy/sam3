@@ -507,6 +507,9 @@ class SequenceGeometryEncoder(nn.Module):
         mask_encoder: MaskEncoder = None,
         add_mask_label: bool = False,
         use_act_ckpt: bool = False,
+        masks_direct_project: bool = True,
+        masks_pool: bool = True,
+        masks_pos_enc: bool = True,
     ):
         super().__init__()
 
@@ -565,7 +568,7 @@ class SequenceGeometryEncoder(nn.Module):
             self.norm = nn.LayerNorm(self.d_model)
 
         self.img_pre_norm = nn.Identity()
-        if self.points_pool_project is not None or self.boxes_pool_project is not None:
+        if self.points_pool_project is not None or self.boxes_pool_project is not None or masks_pool:
             self.img_pre_norm = nn.LayerNorm(self.d_model)
 
         self.encode = None
@@ -585,6 +588,17 @@ class SequenceGeometryEncoder(nn.Module):
         self.add_mask_label = add_mask_label
         self.mask_encoder = mask_encoder
         self.use_act_ckpt = use_act_ckpt
+
+        # Mask-as-box projections (used when mask_encoder is None)
+        self.masks_direct_project = None
+        self.masks_pool_project = None
+        self.masks_pos_enc_project = None
+        if masks_direct_project:
+            self.masks_direct_project = nn.Linear(4, self.d_model)
+        if masks_pool:
+            self.masks_pool_project = nn.Conv2d(self.d_model, self.d_model, self.roi_size)
+        if masks_pos_enc:
+            self.masks_pos_enc_project = nn.Linear(self.d_model + 2, self.d_model)
 
     def _encode_points(self, points, points_mask, points_labels, img_feats):
         points_embed = None
@@ -714,6 +728,74 @@ class SequenceGeometryEncoder(nn.Module):
             masks = masks + self.mask_label_embed(mask_labels.long())
         return masks, attn_mask
 
+    def _encode_masks_2(self, masks, masks_mask, mask_labels, img_feats):
+        """Encode masks as bounding boxes (fallback when mask_encoder is None).
+
+        Converts each mask to its bounding box in normalized cxcywh format, then
+        applies the same pool/direct/pos_enc projections as boxes, but using the
+        dedicated masks_*_project layers. Masked regions are boosted in the ROI
+        features via (1 + mask_roi) weighting.
+        """
+        n_masks, bs = masks.shape[:2]
+        if n_masks == 0:
+            return torch.zeros(0, bs, self.d_model, device=masks.device), masks_mask
+
+        H_mask, W_mask = masks.shape[-2:]
+        boxes_list = []
+        for i in range(n_masks):
+            for j in range(bs):
+                mask = masks[i, j, 0]
+                nonzero = torch.nonzero(mask > 0.5, as_tuple=True)
+                if len(nonzero[0]) > 0:
+                    y_min, y_max = nonzero[0].min(), nonzero[0].max()
+                    x_min, x_max = nonzero[1].min(), nonzero[1].max()
+                    cx = (x_min + x_max) / 2 / W_mask
+                    cy = (y_min + y_max) / 2 / H_mask
+                    w = (x_max - x_min + 1) / W_mask
+                    h = (y_max - y_min + 1) / H_mask
+                    boxes_list.append([cx.item(), cy.item(), w.item(), h.item()])
+                else:
+                    boxes_list.append([0.5, 0.5, 0.1, 0.1])
+
+        boxes = torch.tensor(boxes_list, device=masks.device, dtype=masks.dtype)
+        boxes = boxes.view(n_masks, bs, 4)
+
+        masks_embed = None
+
+        if self.masks_direct_project is not None:
+            masks_embed = self.masks_direct_project(boxes)
+
+        if self.masks_pool_project is not None:
+            H, W = img_feats.shape[-2:]
+            boxes_xyxy = box_cxcywh_to_xyxy(boxes)
+            scale = torch.tensor([W, H, W, H], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device).view(1, 1, 4)
+            boxes_xyxy_px = boxes_xyxy * scale
+            sampled = torchvision.ops.roi_align(
+                img_feats, boxes_xyxy_px.float().transpose(0, 1).unbind(0), self.roi_size
+            )
+            # Boost masked regions: scale feature values by (1 + mask_weight)
+            masks_flat = masks.flatten(0, 1).float()
+            masks_flat = masks_flat.view(n_masks, bs, 1, H_mask, W_mask).transpose(0, 1).flatten(0, 1)
+            mask_scale = torch.tensor([W_mask, H_mask, W_mask, H_mask], dtype=boxes_xyxy.dtype, device=boxes_xyxy.device).view(1, 1, 4)
+            boxes_mask_res = box_cxcywh_to_xyxy(boxes) * mask_scale
+            mask_roi = torchvision.ops.roi_align(
+                masks_flat, boxes_mask_res.float().transpose(0, 1).unbind(0), self.roi_size
+            )
+            sampled = sampled * (1.0 + mask_roi)
+            proj = self.masks_pool_project(sampled)
+            proj = proj.view(bs, n_masks, self.d_model).transpose(0, 1)
+            masks_embed = proj if masks_embed is None else masks_embed + proj
+
+        if self.masks_pos_enc_project is not None:
+            cx, cy, w, h = boxes.unbind(-1)
+            enc = self.pos_enc.encode_boxes(cx.flatten(), cy.flatten(), w.flatten(), h.flatten())
+            enc = enc.view(n_masks, bs, enc.shape[-1])
+            proj = self.masks_pos_enc_project(enc)
+            masks_embed = proj if masks_embed is None else masks_embed + proj
+
+        type_embed = self.label_embed(mask_labels.long())
+        return type_embed + masks_embed, masks_mask
+
     def forward(self, geo_prompt: Prompt, img_feats, img_sizes, img_pos_embeds=None):
         points = geo_prompt.point_embeddings
         points_mask = geo_prompt.point_mask
@@ -731,7 +813,7 @@ class SequenceGeometryEncoder(nn.Module):
             else torch.zeros_like(seq_first_img_feats)
         )
 
-        if self.points_pool_project or self.boxes_pool_project:
+        if self.points_pool_project or self.boxes_pool_project or self.masks_pool_project:
             assert len(img_feats) == len(img_sizes)
             cur_img_feat = img_feats[-1]
             cur_img_feat = self.img_pre_norm(cur_img_feat)
@@ -806,6 +888,15 @@ class SequenceGeometryEncoder(nn.Module):
             )
             if points.size(0) == boxes.size(0) == 0:
                 return masks_embed, masks_mask
+        elif masks is not None and self.mask_encoder is None:
+            masks_embed, masks_mask = self._encode_masks_2(
+                masks=masks,
+                masks_mask=masks_mask,
+                mask_labels=masks_labels,
+                img_feats=img_feats,
+            )
+            if points.size(0) == boxes.size(0) == 0:
+                return masks_embed, masks_mask
         bs = final_embeds.shape[1]
         assert final_mask.shape[0] == bs
         if self.cls_embed is not None:
@@ -831,7 +922,7 @@ class SequenceGeometryEncoder(nn.Module):
                 )
             final_embeds = self.encode_norm(final_embeds)
         # Finally, concat mask embeddings if any
-        if masks is not None and self.mask_encoder is not None:
+        if masks is not None and (self.mask_encoder is not None or self.masks_pool_project is not None or self.masks_direct_project is not None):
             final_embeds, final_mask = concat_padded_sequences(
                 final_embeds, final_mask, masks_embed, masks_mask
             )
